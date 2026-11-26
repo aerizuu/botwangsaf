@@ -40,6 +40,10 @@ function waveformFromPcm(pcm) {
   return Buffer.from(values.map((value) => Math.max(0, Math.min(100, Math.floor((100 * value) / max)))));
 }
 
+function isMissingAudioStream(error) {
+  return /matches no streams|does not contain any stream/i.test(String(error?.stderr || error?.message));
+}
+
 async function toOpus(media) {
   const id = randomUUID();
   const inputPath = path.join(os.tmpdir(), `wa-ss-${id}.${extensionOf(media)}`);
@@ -48,23 +52,30 @@ async function toOpus(media) {
   try {
     await fs.writeFile(inputPath, Buffer.from(media.data, "base64"));
     // Opus only, no cover-art stream, capped to the sticker's 5 seconds.
-    await execFileAsync(FFMPEG_PATH, [
-      "-y",
-      "-i",
-      inputPath,
-      "-t",
-      "5",
-      "-vn",
-      "-map",
-      "0:a:0",
-      "-c:a",
-      "libopus",
-      "-b:a",
-      "64k",
-      "-application",
-      "audio",
-      outputPath,
-    ]);
+    try {
+      await execFileAsync(FFMPEG_PATH, [
+        "-y",
+        "-i",
+        inputPath,
+        "-t",
+        "5",
+        "-vn",
+        "-map",
+        "0:a:0",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "64k",
+        "-application",
+        "audio",
+        outputPath,
+      ]);
+    } catch (error) {
+      if (isMissingAudioStream(error)) {
+        throw new Error("VIDEO_TANPA_AUDIO");
+      }
+      throw error;
+    }
     const buffer = await fs.readFile(outputPath);
     if (buffer.length > 1_000_000) throw new Error("audio sticker terlalu besar");
     const { stdout: pcm } = await execFileAsync(
@@ -97,6 +108,7 @@ async function findVideoSource(message, state) {
 
 module.exports = {
   waveformFromPcm,
+  isMissingAudioStream,
   name: "stikeraudio",
   aliases: ["ss"],
   description: "Membuat stiker bergerak bersuara dari video MP4 yang dikirim atau direply.",
@@ -140,8 +152,13 @@ module.exports = {
         },
       );
     } catch (error) {
-      log("ERROR", "Pembuatan stiker bersuara gagal", getErrorMessage(error));
-      await message.reply("Gagal membuat stiker bersuara. Pastikan video MP4 punya audio.");
+      const detail = getErrorMessage(error);
+      log("WARN", "Pembuatan stiker bersuara gagal", detail);
+      await message.reply(
+        detail === "VIDEO_TANPA_AUDIO"
+          ? "Video itu tidak punya audio. Kirim MP4 yang ada suaranya lalu `.ss`."
+          : "Gagal membuat stiker bersuara. Coba video MP4 lain.",
+      );
     }
   },
 };

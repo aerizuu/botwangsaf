@@ -61,6 +61,12 @@ test("waveform audio 64 byte untuk pemutar mobile", () => {
   assert.equal(Math.max(...waveform), 100);
 });
 
+test("video tanpa audio terdeteksi dari stderr ffmpeg", () => {
+  assert.equal(stikeraudio.isMissingAudioStream({ stderr: "Stream map '0:a:0' matches no streams." }), true);
+  assert.equal(stikeraudio.isMissingAudioStream({ message: "Audio: does not contain any stream" }), true);
+  assert.equal(stikeraudio.isMissingAudioStream({ message: "boom" }), false);
+});
+
 test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {
   const sticker = proto.Message.StickerMessage.create({ url: "webp" });
   const audio = proto.Message.AudioMessage.create({
