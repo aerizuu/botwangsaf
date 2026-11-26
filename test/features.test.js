@@ -92,6 +92,13 @@ test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {
   const stickerFields = fields(wrappedSticker.value);
   assert.ok(stickerFields.some((f) => f.field === 24 && f.value === 0));
   assert.ok(stickerFields.some((f) => f.field === 26));
+
+  const hasMediaDomain = (mediaBytes) => {
+    const context = fields(mediaBytes).find((f) => f.field === 17);
+    return context && fields(context.value).some((f) => f.field === 74 && f.value[0] === 8 && f.value[1] === 1);
+  };
+  assert.ok(hasMediaDomain(wrappedSticker.value));
+  assert.ok(hasMediaDomain(stickerFields.find((f) => f.field === 26).value));
 });
 
 test("encode biasa tidak berubah setelah patch dipasang", () => {

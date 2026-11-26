@@ -2,6 +2,24 @@ const { randomBytes } = require("crypto");
 const { proto, prepareWAMessageMedia } = require("@whiskeysockets/baileys");
 
 const SOUND_STICKER_AUDIO = Symbol("soundStickerAudio");
+const MEDIA_DOMAIN_E2EE = Symbol("soundStickerMediaDomainE2ee");
+
+// WhatsApp marks sound-sticker media with ContextInfo.74 { MediaDomainInfo.1 = E2EE }.
+// Installed WAProto predates that field, so append it at encode time.
+{
+  const ContextInfo = proto.ContextInfo;
+  const encode = ContextInfo.encode;
+  ContextInfo.encode = function (message, writer) {
+    if (writer) {
+      const result = encode.call(this, message, writer);
+      if (message?.[MEDIA_DOMAIN_E2EE]) writer.uint32(74 * 8 + 2).bytes(Buffer.from([8, 1]));
+      return result;
+    }
+    const result = encode.call(this, message);
+    if (message?.[MEDIA_DOMAIN_E2EE]) result.uint32(74 * 8 + 2).bytes(Buffer.from([8, 1]));
+    return result;
+  };
+}
 
 function encodeVarint(value) {
   let num = Number(value);
@@ -33,8 +51,12 @@ function varintField(field, value) {
 // WhatsApp sound sticker wire format:
 // Message.134 { 1 { 26: StickerMessage + StickerMessage.24=0 + StickerMessage.26: AudioMessage } }
 function soundStickerField(stickerMessage, audioMessage) {
-  const stickerBytes = proto.Message.StickerMessage.encode(stickerMessage).finish();
-  const audioBytes = proto.Message.AudioMessage.encode(audioMessage).finish();
+  const withDomain = (media) => ({
+    ...media,
+    contextInfo: { ...(media.contextInfo || {}), [MEDIA_DOMAIN_E2EE]: true },
+  });
+  const stickerBytes = proto.Message.StickerMessage.encode(withDomain(stickerMessage)).finish();
+  const audioBytes = proto.Message.AudioMessage.encode(withDomain(audioMessage)).finish();
   const sticker = Buffer.concat([
     stickerBytes,
     varintField(24, 0),
