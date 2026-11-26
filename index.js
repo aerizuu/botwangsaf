@@ -31,7 +31,9 @@ const AUTH_PATH = process.env.WA_AUTH_PATH || defaultAuthPath;
 const state = {
   activeMenfess: new Map(),
   curhatSessions: new Map(),
-  lastMedia: new Map(), config: {
+  lastMedia: new Map(),
+  stikeraudioSessions: new Map(),
+  config: {
     prefixes: PREFIXES,
     stickerPackname: process.env.STICKER_PACKNAME || "Made with ❤️ by DrxDvs",
     stickerAuthor: process.env.STICKER_AUTHOR || "ENGINE V6 | DrxDvs",
@@ -141,11 +143,11 @@ function unwrapContent(message) {
 }
 function bodyOf(message) {
   const c = unwrapContent(message);
-  return c.conversation || c.extendedTextMessage?.text || c.imageMessage?.caption || c.videoMessage?.caption || "";
+  return c.conversation || c.extendedTextMessage?.text || c.imageMessage?.caption || c.videoMessage?.caption || c.audioMessage?.caption || "";
 }
 function mediaNode(message) {
   const c = unwrapContent(message);
-  return c.imageMessage || c.videoMessage || c.stickerMessage || c.documentMessage || null;
+  return c.imageMessage || c.videoMessage || c.audioMessage || c.stickerMessage || c.documentMessage || null;
 }
 function makeMessage(sock, raw) {
   const key = raw.key;
@@ -156,7 +158,7 @@ function makeMessage(sock, raw) {
     _raw: raw, _data: { from, chatId: from, author: key.participant },
     id: { _serialized: key.id, id: key.id, remote: from, participant: key.participant, fromMe: Boolean(key.fromMe) },
     from, to: from, author: key.participant, body: bodyOf(raw), fromMe: Boolean(key.fromMe),
-    type: mediaNode(raw) ? (unwrapContent(raw).imageMessage ? "image" : "video") : "chat",
+    type: mediaNode(raw) ? (unwrapContent(raw).audioMessage ? "audio" : unwrapContent(raw).imageMessage ? "image" : "video") : "chat",
     hasMedia: Boolean(mediaNode(raw)), hasQuotedMsg: Boolean(quotedContext?.stanzaId),
     async reply(value, _unused, options = {}) {
       return sendContent(sock, from, value, { ...options, quoted: raw });
@@ -187,7 +189,8 @@ function sendContent(sock, jid, content, options = {}) {
 async function downloadMedia(raw) {
   const node = mediaNode(raw);
   if (!node || !node.url) return null;
-  const kind = unwrapContent(raw).imageMessage ? "image" : unwrapContent(raw).videoMessage ? "video" : "document";
+  const c = unwrapContent(raw);
+  const kind = c.imageMessage ? "image" : c.videoMessage ? "video" : c.audioMessage ? "audio" : "document";
   const stream = await downloadContentFromMessage(node, kind);
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
@@ -272,7 +275,7 @@ async function handleMessage(sock, raw) {
       return command.execute({ client, message, args: input.args, text: input.text, commandName: input.name, state, commands,
         sessionKey, helpers: { normalizeNumber, toUserJid, isPrivateUserChat } });
     }
-    for (const name of ["menfess"]) {
+    for (const name of ["stikeraudio", "menfess"]) {
       const command = commands.get(name);
       if (command?.handleSessionMessage && await command.handleSessionMessage({ client, message, state, helpers: { isPrivateUserChat } })) return;
     }

@@ -165,6 +165,10 @@ module.exports = {
   aliases: ["sticker", "s"],
   description: "Membuat stiker dari gambar/video pendek yang dikirim atau direply.",
   usage: "stiker / s",
+  // Dipakai ulang oleh command stikeraudio (.ss).
+  downloadMediaWithRetry,
+  getQuotedMediaWithRetry,
+  getErrorMessage,
   async execute({ message, state }) {
     let sourceMessage = message;
 
@@ -204,7 +208,7 @@ module.exports = {
     const isVideo = mimeType.startsWith("video/");
 
     if (!isImage && !isVideo) {
-      await message.reply("Media harus berupa gambar atau video.");
+      await message.reply("Media harus gambar/video. Untuk audio pakai `.ss`.");
       return;
     }
 

@@ -13,7 +13,7 @@ module.exports = {
     );
 
     const commandCategories = {
-      "Media": ["stiker", "xbg", "video", "audio", "tiktok", "ig", "yt"],
+      "Media": ["stiker", "stikeraudio", "xbg", "video", "audio", "tiktok", "ig", "yt"],
       "Menfess": ["menfess", "endconfess"],
       "Utilitas": [
         "ping",
