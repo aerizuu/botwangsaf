@@ -65,6 +65,11 @@ test("video tanpa audio terdeteksi dari stderr ffmpeg", () => {
   assert.equal(stikeraudio.isMissingAudioStream({ stderr: "Stream map '0:a:0' matches no streams." }), true);
   assert.equal(stikeraudio.isMissingAudioStream({ message: "Audio: does not contain any stream" }), true);
   assert.equal(stikeraudio.isMissingAudioStream({ message: "boom" }), false);
+
+  const original = new Error("ffmpeg\nStream map '0:a:0' matches no streams.");
+  assert.equal(stikeraudio.markNoAudio(original), original);
+  assert.equal(original.soundStickerNoAudio, true);
+  assert.match(original.message, /matches no streams/);
 });
 
 test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {

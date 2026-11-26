@@ -44,6 +44,11 @@ function isMissingAudioStream(error) {
   return /matches no streams|does not contain any stream/i.test(String(error?.stderr || error?.message));
 }
 
+function markNoAudio(error) {
+  if (isMissingAudioStream(error)) error.soundStickerNoAudio = true;
+  return error;
+}
+
 async function toOpus(media) {
   const id = randomUUID();
   const inputPath = path.join(os.tmpdir(), `wa-ss-${id}.${extensionOf(media)}`);
@@ -71,10 +76,7 @@ async function toOpus(media) {
         outputPath,
       ]);
     } catch (error) {
-      if (isMissingAudioStream(error)) {
-        throw new Error("VIDEO_TANPA_AUDIO");
-      }
-      throw error;
+      throw markNoAudio(error);
     }
     const buffer = await fs.readFile(outputPath);
     if (buffer.length > 1_000_000) throw new Error("audio sticker terlalu besar");
@@ -109,6 +111,7 @@ async function findVideoSource(message, state) {
 module.exports = {
   waveformFromPcm,
   isMissingAudioStream,
+  markNoAudio,
   name: "stikeraudio",
   aliases: ["ss"],
   description: "Membuat stiker bergerak bersuara dari video MP4 yang dikirim atau direply.",
@@ -155,7 +158,7 @@ module.exports = {
       const detail = getErrorMessage(error);
       log("ERROR", "Pembuatan stiker bersuara gagal", detail);
       await message.reply(
-        detail === "VIDEO_TANPA_AUDIO"
+        error?.soundStickerNoAudio
           ? "Video itu tidak punya audio. Kirim MP4 yang ada suaranya lalu `.ss`."
           : "Gagal membuat stiker bersuara. Coba video MP4 lain.",
       );
