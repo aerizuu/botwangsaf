@@ -23,6 +23,7 @@ function extensionOf(media) {
 }
 
 function waveformFromPcm(pcm) {
+  if (!Buffer.isBuffer(pcm)) pcm = Buffer.from(pcm || "", "binary");
   const total = Math.floor(pcm.length / 2);
   if (!total) return Buffer.alloc(0);
   const count = 64;
@@ -80,11 +81,12 @@ async function toOpus(media) {
     }
     const buffer = await fs.readFile(outputPath);
     if (buffer.length > 1_000_000) throw new Error("audio sticker terlalu besar");
-    const { stdout: pcm } = await execFileAsync(
+    const { stdout } = await execFileAsync(
       FFMPEG_PATH,
       ["-v", "error", "-i", outputPath, "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"],
-      { maxBuffer: 32 * 1024 * 1024 },
+      { encoding: "buffer", maxBuffer: 32 * 1024 * 1024 },
     );
+    const pcm = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || "", "binary");
     return {
       data: buffer.toString("base64"),
       waveform: waveformFromPcm(pcm).toString("base64"),

@@ -59,6 +59,7 @@ test("waveform audio 64 byte untuk pemutar mobile", () => {
   const waveform = stikeraudio.waveformFromPcm(pcm);
   assert.equal(waveform.length, 64);
   assert.equal(Math.max(...waveform), 100);
+  assert.deepEqual(stikeraudio.waveformFromPcm(pcm.toString("binary")), waveform);
 });
 
 test("video tanpa audio terdeteksi dari stderr ffmpeg", () => {
