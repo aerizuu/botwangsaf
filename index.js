@@ -323,7 +323,6 @@ async function start(selectedMode) {
     // Pairing may take longer on a cloud host. Do not abort the request while
     // WhatsApp is waiting for the code entered on the phone.
     defaultQueryTimeoutMs: undefined,
-    patchMessageBeforeSending: soundSticker.patchMessageBeforeSending,
   });
   sock.ev.on("creds.update", saveCreds);
   let pairingRequested = false;

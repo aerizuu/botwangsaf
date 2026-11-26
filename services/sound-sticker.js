@@ -1,7 +1,7 @@
+const { randomBytes } = require("crypto");
 const { proto, prepareWAMessageMedia } = require("@whiskeysockets/baileys");
 
 const SOUND_STICKER_AUDIO = Symbol("soundStickerAudio");
-const pendingAudio = new Map();
 
 function encodeVarint(value) {
   let num = Number(value);
@@ -15,19 +15,22 @@ function encodeVarint(value) {
   return Buffer.from(bytes);
 }
 
-function tag(field, wireType) {
-  return encodeVarint(field * 8 + wireType);
-}
-
 function bytesField(field, bytes) {
-  return Buffer.concat([tag(field, 2), encodeVarint(bytes.length), bytes]);
+  return Buffer.concat([
+    encodeVarint(field * 8 + 2),
+    encodeVarint(bytes.length),
+    bytes,
+  ]);
 }
 
 function varintField(field, value) {
-  return Buffer.concat([tag(field, 0), encodeVarint(value)]);
+  return Buffer.concat([
+    encodeVarint(field * 8),
+    encodeVarint(value),
+  ]);
 }
 
-// WA sound sticker wire format (confirmed from real clients):
+// WhatsApp sound sticker wire format:
 // Message.134 { 1 { 26: StickerMessage + StickerMessage.24=0 + StickerMessage.26: AudioMessage } }
 function soundStickerField(stickerMessage, audioMessage) {
   const stickerBytes = proto.Message.StickerMessage.encode(stickerMessage).finish();
@@ -47,16 +50,20 @@ function install() {
 
   Message.encode = function (message, writer) {
     const audio = message?.[SOUND_STICKER_AUDIO];
-    if (!audio || !message.stickerMessage) return encode.call(this, message, writer);
+    if (!audio || !message.stickerMessage) {
+      return encode.call(this, message, writer);
+    }
 
     const { stickerMessage, ...rest } = message;
-    const base = encode.call(this, rest).finish();
-    const bytes = Buffer.concat([base, soundStickerField(stickerMessage, audio)]);
+    const extra = soundStickerField(stickerMessage, audio);
     if (writer) {
-      writer.bytes(bytes);
+      // Nested encodes (deviceSentMessage) pass a forked writer; write tagged fields.
+      encode.call(this, rest, writer);
+      writer.uint32(134 * 8 + 2).bytes(extra);
       return writer;
     }
-    return { finish: () => bytes };
+    const base = encode.call(this, rest).finish();
+    return { finish: () => Buffer.concat([base, extra]) };
   };
   Message.__soundStickerPatched = true;
 }
@@ -74,23 +81,20 @@ async function uploadAudio(sock, buffer) {
   return audioMessage;
 }
 
-function patchMessageBeforeSending(message) {
-  const audio = pendingAudio.get(message?.key?.id);
-  if (audio && message?.message && !message.message[SOUND_STICKER_AUDIO]) {
-    message.message[SOUND_STICKER_AUDIO] = audio;
-  }
-  return message;
-}
-
 async function sendSoundSticker(sock, jid, stickerBuffer, audioBuffer, options = {}) {
-  const messageId = require("crypto").randomBytes(16).toString("hex");
-  pendingAudio.set(messageId, await uploadAudio(sock, audioBuffer));
-  try {
-    const { soundStickerAudio, ...sendOptions } = options;
-    return await sock.sendMessage(jid, { sticker: stickerBuffer }, { ...sendOptions, messageId });
-  } finally {
-    pendingAudio.delete(messageId);
-  }
+  const [stickerMessage, audioMessage] = await Promise.all([
+    prepareWAMessageMedia(
+      { sticker: stickerBuffer },
+      { upload: sock.waUploadToServer },
+    ).then(({ stickerMessage: sticker }) => sticker),
+    uploadAudio(sock, audioBuffer),
+  ]);
+
+  const message = proto.Message.create({ stickerMessage });
+  message[SOUND_STICKER_AUDIO] = audioMessage;
+  const messageId = options.messageId || randomBytes(16).toString("hex");
+  await sock.relayMessage(jid, message, { messageId });
+  return { key: { remoteJid: jid, id: messageId, fromMe: true } };
 }
 
 module.exports = {
@@ -98,6 +102,5 @@ module.exports = {
   soundStickerField,
   install,
   uploadAudio,
-  patchMessageBeforeSending,
   sendSoundSticker,
 };

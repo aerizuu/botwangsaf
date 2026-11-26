@@ -92,3 +92,28 @@ test("encode patch memindahkan stiker bersuara ke field 134", () => {
   assert.ok(!top.some((f) => f.field === 26));
   assert.ok(!proto.Message.decode(bytes).stickerMessage);
 });
+
+test("encode patch aman dengan writer dan menempel di deviceSentMessage", () => {
+  soundSticker.install();
+  const { Writer } = require("protobufjs/minimal");
+  const message = proto.Message.create({ stickerMessage: { url: "webp" } });
+  const audio = proto.Message.AudioMessage.create({
+    url: "opus",
+    mimetype: "audio/ogg; codecs=opus",
+  });
+  message[soundSticker.SOUND_STICKER_AUDIO] = audio;
+
+  const writer = Writer.create();
+  proto.Message.encode(message, writer);
+  const direct = fields(writer.finish());
+  assert.ok(direct.some((f) => f.field === 134));
+  assert.ok(!direct.some((f) => f.field === 26));
+
+  const outer = proto.Message.create({
+    deviceSentMessage: { destinationJid: "1@s.whatsapp.net", message },
+  });
+  const nestedMessage = fields(
+    fields(proto.Message.encode(outer).finish()).find((f) => f.field === 31).value,
+  ).find((f) => f.field === 2);
+  assert.ok(fields(nestedMessage.value).some((f) => f.field === 134));
+});
