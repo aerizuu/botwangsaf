@@ -1,11 +1,47 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const { proto } = require("@whiskeysockets/baileys");
+const soundSticker = require(path.join(__dirname, "..", "services", "sound-sticker"));
 
+const stiker = require(path.join(__dirname, "..", "commands", "stiker"));
 const stikeraudio = require(path.join(__dirname, "..", "commands", "stikeraudio"));
 
+function readVarint(buf, offset) {
+  let value = 0;
+  let shift = 0;
+  let i = offset;
+  for (;;) {
+    const byte = buf[i++];
+    value += (byte & 0x7f) * 2 ** shift;
+    if (!(byte & 0x80)) return [value, i];
+    shift += 7;
+  }
+}
+
+function fields(buf) {
+  const out = [];
+  let i = 0;
+  while (i < buf.length) {
+    const [tag, afterTag] = readVarint(buf, i);
+    const field = Math.floor(tag / 8);
+    const wire = tag % 8;
+    if (wire === 2) {
+      const [len, afterLen] = readVarint(buf, afterTag);
+      out.push({ field, wire, value: buf.subarray(afterLen, afterLen + len) });
+      i = afterLen + len;
+    } else if (wire === 0) {
+      const [value, afterValue] = readVarint(buf, afterTag);
+      out.push({ field, wire, value });
+      i = afterValue;
+    } else {
+      throw new Error(`unexpected wire type ${wire}`);
+    }
+  }
+  return out;
+}
+
 test("alias .s dan .ss mengarah ke command yang benar", () => {
-  const stiker = require(path.join(__dirname, "..", "commands", "stiker"));
   const map = new Map();
   for (const command of [stiker, stikeraudio]) {
     map.set(command.name, command);
@@ -15,16 +51,44 @@ test("alias .s dan .ss mengarah ke command yang benar", () => {
   assert.equal(map.get("ss"), stikeraudio);
 });
 
-test("sesi .ss menunggu pasangan foto + audio", () => {
-  const session = { image: null, audio: null, at: Date.now() };
-  const photo = { mimetype: "image/jpeg", data: "x" };
-  const voice = { mimetype: "audio/ogg; codecs=opus", data: "y" };
+test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {
+  const sticker = proto.Message.StickerMessage.create({ url: "webp" });
+  const audio = proto.Message.AudioMessage.create({
+    url: "opus",
+    mimetype: "audio/ogg; codecs=opus",
+  });
+  const bytes = soundSticker.soundStickerField(sticker, audio);
 
-  assert.equal(stikeraudio.classifyMedia(photo), "image");
-  assert.equal(stikeraudio.classifyMedia(voice), "audio");
-  assert.equal(stikeraudio.applyMediaToSession(session, "image", photo), "waiting");
-  assert.equal(stikeraudio.applyMediaToSession(session, "image", photo), "duplicate");
-  assert.equal(stikeraudio.applyMediaToSession(session, "audio", voice), "complete");
-  assert.equal(session.image, photo);
-  assert.equal(session.audio, voice);
+  const wrapper = fields(bytes);
+  assert.equal(wrapper.length, 1);
+  assert.equal(wrapper[0].field, 134);
+
+  const inner = fields(fields(wrapper[0].value)[0].value);
+  const wrappedSticker = inner.find((f) => f.field === 26);
+  assert.ok(wrappedSticker);
+
+  const stickerFields = fields(wrappedSticker.value);
+  assert.ok(stickerFields.some((f) => f.field === 24 && f.value === 0));
+  assert.ok(stickerFields.some((f) => f.field === 26));
+});
+
+test("encode biasa tidak berubah setelah patch dipasang", () => {
+  soundSticker.install();
+  const message = proto.Message.create({ conversation: "halo" });
+  assert.equal(proto.Message.decode(proto.Message.encode(message).finish()).conversation, "halo");
+});
+
+test("encode patch memindahkan stiker bersuara ke field 134", () => {
+  soundSticker.install();
+  const message = proto.Message.create({ stickerMessage: { url: "webp" } });
+  message[soundSticker.SOUND_STICKER_AUDIO] = proto.Message.AudioMessage.create({
+    url: "opus",
+    mimetype: "audio/ogg; codecs=opus",
+  });
+
+  const bytes = proto.Message.encode(message).finish();
+  const top = fields(bytes);
+  assert.ok(top.some((f) => f.field === 134));
+  assert.ok(!top.some((f) => f.field === 26));
+  assert.ok(!proto.Message.decode(bytes).stickerMessage);
 });

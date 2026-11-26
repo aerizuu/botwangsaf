@@ -169,6 +169,7 @@ module.exports = {
   downloadMediaWithRetry,
   getQuotedMediaWithRetry,
   getErrorMessage,
+  convertToWebp,
   async execute({ message, state }) {
     let sourceMessage = message;
 

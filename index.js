@@ -8,6 +8,8 @@ const qrcode = require("qrcode-terminal");
 const P = require("pino");
 const { Resvg } = require("@resvg/resvg-js");
 const { log } = require("./services/logger");
+const soundSticker = require("./services/sound-sticker");
+soundSticker.install();
 const {
   default: makeWASocket,
   Browsers,
@@ -32,7 +34,6 @@ const state = {
   activeMenfess: new Map(),
   curhatSessions: new Map(),
   lastMedia: new Map(),
-  stikeraudioSessions: new Map(),
   config: {
     prefixes: PREFIXES,
     stickerPackname: process.env.STICKER_PACKNAME || "Made with ❤️ by DrxDvs",
@@ -177,6 +178,15 @@ function sendContent(sock, jid, content, options = {}) {
   if (typeof content === "string") return sock.sendMessage(jid, { text: content }, options);
   if (content?.data && content?.mimetype) {
     const buffer = Buffer.from(content.data, "base64");
+    if (options.soundStickerAudio) {
+      return soundSticker.sendSoundSticker(
+        sock,
+        jid,
+        buffer,
+        Buffer.from(options.soundStickerAudio, "base64"),
+        options,
+      );
+    }
     if (content.mimetype === "image/webp" || options.sendMediaAsSticker) {
       return sock.sendMessage(jid, { sticker: buffer }, options);
     }
@@ -275,7 +285,7 @@ async function handleMessage(sock, raw) {
       return command.execute({ client, message, args: input.args, text: input.text, commandName: input.name, state, commands,
         sessionKey, helpers: { normalizeNumber, toUserJid, isPrivateUserChat } });
     }
-    for (const name of ["stikeraudio", "menfess"]) {
+    for (const name of ["menfess"]) {
       const command = commands.get(name);
       if (command?.handleSessionMessage && await command.handleSessionMessage({ client, message, state, helpers: { isPrivateUserChat } })) return;
     }
@@ -313,6 +323,7 @@ async function start(selectedMode) {
     // Pairing may take longer on a cloud host. Do not abort the request while
     // WhatsApp is waiting for the code entered on the phone.
     defaultQueryTimeoutMs: undefined,
+    patchMessageBeforeSending: soundSticker.patchMessageBeforeSending,
   });
   sock.ev.on("creds.update", saveCreds);
   let pairingRequested = false;
