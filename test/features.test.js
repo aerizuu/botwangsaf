@@ -51,6 +51,16 @@ test("alias .s dan .ss mengarah ke command yang benar", () => {
   assert.equal(map.get("ss"), stikeraudio);
 });
 
+test("waveform audio 64 byte untuk pemutar mobile", () => {
+  const pcm = Buffer.alloc(64 * 100 * 2);
+  for (let i = 0; i < pcm.length / 2; i++) {
+    pcm.writeInt16LE(i % 2 ? 0 : 16000, i * 2);
+  }
+  const waveform = stikeraudio.waveformFromPcm(pcm);
+  assert.equal(waveform.length, 64);
+  assert.equal(Math.max(...waveform), 100);
+});
+
 test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {
   const sticker = proto.Message.StickerMessage.create({ url: "webp" });
   const audio = proto.Message.AudioMessage.create({

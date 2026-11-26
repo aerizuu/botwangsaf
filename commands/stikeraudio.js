@@ -22,6 +22,24 @@ function extensionOf(media) {
     ?.split(";")[0] || "bin";
 }
 
+function waveformFromPcm(pcm) {
+  const total = Math.floor(pcm.length / 2);
+  if (!total) return Buffer.alloc(0);
+  const count = 64;
+  const block = Math.max(1, Math.floor(total / count));
+  const values = [];
+  for (let i = 0; i < count; i++) {
+    let sum = 0;
+    for (let j = 0; j < block; j++) {
+      const index = i * block + j;
+      sum += index < total ? Math.abs(pcm.readInt16LE(index * 2)) / 32768 : 0;
+    }
+    values.push(sum / block);
+  }
+  const max = Math.max(...values) || 1;
+  return Buffer.from(values.map((value) => Math.max(0, Math.min(100, Math.floor((100 * value) / max)))));
+}
+
 async function toOpus(media) {
   const id = randomUUID();
   const inputPath = path.join(os.tmpdir(), `wa-ss-${id}.${extensionOf(media)}`);
@@ -49,7 +67,16 @@ async function toOpus(media) {
     ]);
     const buffer = await fs.readFile(outputPath);
     if (buffer.length > 1_000_000) throw new Error("audio sticker terlalu besar");
-    return buffer.toString("base64");
+    const { stdout: pcm } = await execFileAsync(
+      FFMPEG_PATH,
+      ["-v", "error", "-i", outputPath, "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"],
+      { maxBuffer: 32 * 1024 * 1024 },
+    );
+    return {
+      data: buffer.toString("base64"),
+      waveform: waveformFromPcm(pcm).toString("base64"),
+      seconds: Math.max(1, Math.round(pcm.length / 2 / 8000)),
+    };
   } finally {
     await Promise.allSettled([fs.unlink(inputPath), fs.unlink(outputPath)]);
   }
@@ -69,6 +96,7 @@ async function findVideoSource(message, state) {
 }
 
 module.exports = {
+  waveformFromPcm,
   name: "stikeraudio",
   aliases: ["ss"],
   description: "Membuat stiker bergerak bersuara dari video MP4 yang dikirim atau direply.",
@@ -95,7 +123,7 @@ module.exports = {
     }
 
     try {
-      const [sticker, audioBase64] = await Promise.all([
+      const [sticker, audio] = await Promise.all([
         convertToWebp(media),
         toOpus(media),
       ]);
@@ -104,7 +132,9 @@ module.exports = {
         undefined,
         {
           sendMediaAsSticker: true,
-          soundStickerAudio: audioBase64,
+          soundStickerAudio: audio.data,
+          soundStickerWaveform: audio.waveform,
+          soundStickerSeconds: audio.seconds,
           stickerName: state.config.stickerPackname,
           stickerAuthor: state.config.stickerAuthor,
         },

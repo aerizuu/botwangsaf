@@ -68,13 +68,16 @@ function install() {
   Message.__soundStickerPatched = true;
 }
 
-async function uploadAudio(sock, buffer) {
+async function uploadAudio(sock, buffer, options = {}) {
   const { audioMessage } = await prepareWAMessageMedia(
     {
       audio: buffer,
       mimetype: "audio/ogg; codecs=opus",
       ptt: false,
-      seconds: 5,
+      seconds: options.soundStickerSeconds || 5,
+      ...(options.soundStickerWaveform
+        ? { waveform: Buffer.from(options.soundStickerWaveform, "base64") }
+        : {}),
     },
     { upload: sock.waUploadToServer },
   );
@@ -87,7 +90,7 @@ async function sendSoundSticker(sock, jid, stickerBuffer, audioBuffer, options =
       { sticker: stickerBuffer },
       { upload: sock.waUploadToServer },
     ).then(({ stickerMessage: sticker }) => sticker),
-    uploadAudio(sock, audioBuffer),
+    uploadAudio(sock, audioBuffer, options),
   ]);
 
   const message = proto.Message.create({ stickerMessage });
