@@ -153,7 +153,7 @@ module.exports = {
       );
     } catch (error) {
       const detail = getErrorMessage(error);
-      log("WARN", "Pembuatan stiker bersuara gagal", detail);
+      log("ERROR", "Pembuatan stiker bersuara gagal", detail);
       await message.reply(
         detail === "VIDEO_TANPA_AUDIO"
           ? "Video itu tidak punya audio. Kirim MP4 yang ada suaranya lalu `.ss`."
