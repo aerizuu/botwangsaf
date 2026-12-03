@@ -8,6 +8,8 @@ const { Sticker, StickerTypes } = require("wa-sticker-formatter");
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || "ffmpeg";
+const DEFAULT_MAX_VIDEO_SECONDS = Number(process.env.STICKER_MAX_SECONDS) || 16;
+const DEFAULT_MAX_STICKER_BYTES = Number(process.env.STICKER_MAX_BYTES) || 2_000_000;
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -103,41 +105,58 @@ async function getQuotedMediaWithRetry(message) {
   return null;
 }
 
-async function convertToWebp(media) {
+async function convertToWebp(media, options = {}) {
   const mimeType = String(media.mimetype || "").toLowerCase();
-  const extension = mimeType.split("/")[1] || "bin";
+  const isVideo = mimeType.startsWith("video/");
+  const extension = mimeType.split(";")[0].split("/")[1] || "bin";
+  const maxSeconds = Number(options.maxSeconds) || DEFAULT_MAX_VIDEO_SECONDS;
+  const maxBytes = Number(options.maxBytes) || DEFAULT_MAX_STICKER_BYTES;
   const id = randomUUID();
   const inputPath = path.join(os.tmpdir(), `wa-sticker-${id}.${extension}`);
   const outputPath = path.join(os.tmpdir(), `wa-sticker-${id}.webp`);
+
+  const encodeWebp = async ({ fps, quality, size }) => {
+    const squareFilter =
+      `scale=${size}:${size}:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p`;
+    const videoFilter = isVideo ? `fps=${fps},${squareFilter}` : squareFilter;
+
+    await execFileAsync(
+      FFMPEG_PATH,
+      [
+        "-y",
+        "-i",
+        inputPath,
+        "-vf",
+        videoFilter,
+        "-vcodec",
+        "libwebp",
+        "-lossless",
+        "0",
+        "-compression_level",
+        "6",
+        "-q:v",
+        String(quality),
+        ...(isVideo ? ["-t", String(maxSeconds), "-loop", "0", "-an"] : ["-loop", "0"]),
+        outputPath,
+      ],
+      { maxBuffer: 16 * 1024 * 1024 },
+    );
+    return fs.readFile(outputPath);
+  };
 
   try {
     await fs.writeFile(inputPath, Buffer.from(media.data, "base64"));
     // Keep the complete original image. WhatsApp requires a square canvas, so
     // fit the image inside 512x512 and use transparent space around it instead
     // of cropping the user's photo or adding black bars.
-    const squareFilter =
-      "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=yuva420p";
-    const videoFilter = mimeType.startsWith("video/")
-      ? `fps=10,${squareFilter}`
-      : squareFilter;
+    let stickerBuffer = await encodeWebp({ fps: 10, quality: 75, size: 512 });
+    if (isVideo && stickerBuffer.length > maxBytes) {
+      stickerBuffer = await encodeWebp({ fps: 8, quality: 50, size: 512 });
+    }
+    if (isVideo && stickerBuffer.length > maxBytes) {
+      stickerBuffer = await encodeWebp({ fps: 6, quality: 35, size: 384 });
+    }
 
-    await execFileAsync(FFMPEG_PATH, [
-      "-y",
-      "-i",
-      inputPath,
-      "-vf",
-      videoFilter,
-      "-vcodec",
-      "libwebp",
-      "-lossless",
-      "0",
-      "-q:v",
-      "75",
-      ...(mimeType.startsWith("video/") ? ["-t", "6", "-loop", "0", "-an"] : ["-loop", "0"]),
-      outputPath,
-    ]);
-
-    const stickerBuffer = await fs.readFile(outputPath);
     const packName = process.env.STICKER_PACKNAME || "Made with ❤️ by DrxDvs";
     const author = process.env.STICKER_AUTHOR || "ENGINE V6 | DrxDvs";
     // Use the formatter's WhatsApp-compatible EXIF writer. Hand-building the

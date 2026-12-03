@@ -14,6 +14,9 @@ const { log } = require("../services/logger");
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || "ffmpeg";
+const MAX_DURATION_SECONDS = Number(process.env.SOUND_STICKER_MAX_SECONDS) || 16;
+const MAX_AUDIO_BYTES = Number(process.env.SOUND_STICKER_MAX_AUDIO_BYTES) || 5_000_000;
+const MAX_STICKER_BYTES = Number(process.env.SOUND_STICKER_MAX_STICKER_BYTES) || 2_000_000;
 
 function extensionOf(media) {
   return String(media?.mimetype || "")
@@ -57,30 +60,48 @@ async function toOpus(media) {
 
   try {
     await fs.writeFile(inputPath, Buffer.from(media.data, "base64"));
-    // Opus only, no cover-art stream, capped to the sticker's 5 seconds.
+    // Mono 48kHz Ogg Opus for mobile WhatsApp compatibility, capped to MAX_DURATION_SECONDS.
     try {
-      await execFileAsync(FFMPEG_PATH, [
-        "-y",
-        "-i",
-        inputPath,
-        "-t",
-        "5",
-        "-vn",
-        "-map",
-        "0:a:0",
-        "-c:a",
-        "libopus",
-        "-b:a",
-        "64k",
-        "-application",
-        "audio",
-        outputPath,
-      ]);
+      await execFileAsync(
+        FFMPEG_PATH,
+        [
+          "-y",
+          "-i",
+          inputPath,
+          "-t",
+          String(MAX_DURATION_SECONDS),
+          "-vn",
+          "-sn",
+          "-dn",
+          "-map",
+          "0:a:0",
+          "-map_metadata",
+          "-1",
+          "-ac",
+          "1",
+          "-ar",
+          "48000",
+          "-c:a",
+          "libopus",
+          "-b:a",
+          "64k",
+          "-vbr",
+          "on",
+          "-application",
+          "audio",
+          "-avoid_negative_ts",
+          "make_zero",
+          "-f",
+          "ogg",
+          outputPath,
+        ],
+        { maxBuffer: 16 * 1024 * 1024 },
+      );
     } catch (error) {
       throw markNoAudio(error);
     }
     const buffer = await fs.readFile(outputPath);
-    if (buffer.length > 1_000_000) throw new Error("audio sticker terlalu besar");
+    if (buffer.length > MAX_AUDIO_BYTES) throw new Error("audio sticker terlalu besar");
     const { stdout } = await execFileAsync(
       FFMPEG_PATH,
       ["-v", "error", "-i", outputPath, "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"],
@@ -111,6 +132,9 @@ async function findVideoSource(message, state) {
 }
 
 module.exports = {
+  MAX_DURATION_SECONDS,
+  MAX_AUDIO_BYTES,
+  MAX_STICKER_BYTES,
   waveformFromPcm,
   isMissingAudioStream,
   markNoAudio,
@@ -141,7 +165,10 @@ module.exports = {
 
     try {
       const [sticker, audio] = await Promise.all([
-        convertToWebp(media),
+        convertToWebp(media, {
+          maxSeconds: MAX_DURATION_SECONDS,
+          maxBytes: MAX_STICKER_BYTES,
+        }),
         toOpus(media),
       ]);
       await message.reply(

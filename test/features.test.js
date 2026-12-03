@@ -122,21 +122,30 @@ test("encode patch memindahkan stiker bersuara ke field 134", () => {
   assert.ok(!proto.Message.decode(bytes).stickerMessage);
 });
 
-test("encode patch aman dengan writer dan menempel di deviceSentMessage", () => {
+test("encode patch aman dengan writer dan menempel di deviceSentMessage tanpa double-wrap", () => {
   soundSticker.install();
   const { Writer } = require("protobufjs/minimal");
-  const message = proto.Message.create({ stickerMessage: { url: "webp" } });
+  const message = proto.Message.create({ stickerMessage: { url: "webp", isAnimated: true } });
   const audio = proto.Message.AudioMessage.create({
     url: "opus",
     mimetype: "audio/ogg; codecs=opus",
+    ptt: true,
   });
   message[soundSticker.SOUND_STICKER_AUDIO] = audio;
 
+  const noWriterBytes = proto.Message.encode(message).finish();
   const writer = Writer.create();
   proto.Message.encode(message, writer);
-  const direct = fields(writer.finish());
-  assert.ok(direct.some((f) => f.field === 134));
+  const withWriterBytes = writer.finish();
+  assert.deepEqual(withWriterBytes, noWriterBytes);
+
+  const direct = fields(withWriterBytes);
+  const direct134 = direct.find((f) => f.field === 134);
+  assert.ok(direct134);
   assert.ok(!direct.some((f) => f.field === 26));
+  const directInner = fields(direct134.value);
+  assert.equal(directInner[0].field, 1);
+  assert.equal(fields(directInner[0].value)[0].field, 26);
 
   const outer = proto.Message.create({
     deviceSentMessage: { destinationJid: "1@s.whatsapp.net", message },
@@ -144,5 +153,17 @@ test("encode patch aman dengan writer dan menempel di deviceSentMessage", () => 
   const nestedMessage = fields(
     fields(proto.Message.encode(outer).finish()).find((f) => f.field === 31).value,
   ).find((f) => f.field === 2);
-  assert.ok(fields(nestedMessage.value).some((f) => f.field === 134));
+  const nested134 = fields(nestedMessage.value).find((f) => f.field === 134);
+  assert.ok(nested134);
+  const nestedInner = fields(nested134.value);
+  assert.equal(nestedInner[0].field, 1);
+  const nestedSticker = fields(nestedInner[0].value).find((f) => f.field === 26);
+  assert.ok(nestedSticker);
+  assert.ok(fields(nestedSticker.value).some((f) => f.field === 26));
+});
+
+test("batas durasi dan ukuran maksimal .ss sudah diperbesar", () => {
+  assert.ok(stikeraudio.MAX_DURATION_SECONDS >= 16);
+  assert.ok(stikeraudio.MAX_AUDIO_BYTES >= 5_000_000);
+  assert.ok(stikeraudio.MAX_STICKER_BYTES >= 2_000_000);
 });
