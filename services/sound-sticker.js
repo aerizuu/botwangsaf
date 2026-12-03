@@ -1,5 +1,6 @@
 const { randomBytes } = require("crypto");
 const { proto, prepareWAMessageMedia } = require("@whiskeysockets/baileys");
+const { log } = require("./logger");
 
 const SOUND_STICKER_AUDIO = Symbol("soundStickerAudio");
 const MEDIA_DOMAIN_E2EE = Symbol("soundStickerMediaDomainE2ee");
@@ -48,6 +49,109 @@ function varintField(field, value) {
   ]);
 }
 
+function readVarint(buf, offset) {
+  let value = 0;
+  let shift = 0;
+  let i = offset;
+  while (i < buf.length) {
+    const byte = buf[i++];
+    value += (byte & 0x7f) * 2 ** shift;
+    if (!(byte & 0x80)) return [value, i];
+    shift += 7;
+    if (shift > 56) return null;
+  }
+  return null;
+}
+
+function parseWireFields(buf) {
+  const out = [];
+  let i = 0;
+  while (i < buf.length) {
+    const tagRes = readVarint(buf, i);
+    if (!tagRes) return null;
+    const [tag, afterTag] = tagRes;
+    const field = Math.floor(tag / 8);
+    const wire = tag % 8;
+    if (field <= 0) return null;
+    if (wire === 0) {
+      const valRes = readVarint(buf, afterTag);
+      if (!valRes) return null;
+      out.push({ field, wire, value: valRes[0] });
+      i = valRes[1];
+    } else if (wire === 1) {
+      if (afterTag + 8 > buf.length) return null;
+      out.push({ field, wire, value: buf.subarray(afterTag, afterTag + 8) });
+      i = afterTag + 8;
+    } else if (wire === 2) {
+      const lenRes = readVarint(buf, afterTag);
+      if (!lenRes) return null;
+      const [len, afterLen] = lenRes;
+      if (afterLen + len > buf.length) return null;
+      out.push({ field, wire, value: buf.subarray(afterLen, afterLen + len) });
+      i = afterLen + len;
+    } else if (wire === 5) {
+      if (afterTag + 4 > buf.length) return null;
+      out.push({ field, wire, value: buf.subarray(afterTag, afterTag + 4) });
+      i = afterTag + 4;
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function summarizeWire(buf, depth = 0) {
+  const list = parseWireFields(buf);
+  if (!list) return `<bytes:${buf.length}>`;
+  return list.map(({ field, wire, value }) => {
+    if (wire === 0) return { f: field, v: value };
+    if (wire !== 2) return { f: field, w: wire, len: value.length };
+    if (depth < 5) {
+      const nested = parseWireFields(value);
+      if (nested && nested.length > 0 && nested.every((item) => item.field <= 200)) {
+        const text = value.toString("utf8");
+        const isPrintableText =
+          value.length > 0 &&
+          /^[\x20-\x7e\u00a0-\uffff]+$/.test(text) &&
+          (text.startsWith("http") || text.startsWith("/") || text.includes("/"));
+        if (!isPrintableText) {
+          return { f: field, sub: summarizeWire(value, depth + 1) };
+        }
+      }
+    }
+    const text = value.toString("utf8");
+    const isAscii = value.length > 0 && value.length <= 80 && /^[\x20-\x7e]+$/.test(text);
+    if (isAscii && !text.startsWith("http") && !text.startsWith("/")) {
+      return { f: field, s: text };
+    }
+    return { f: field, len: value.length };
+  });
+}
+
+function inspectIncomingSoundSticker(rawBytes) {
+  if (!rawBytes || rawBytes.length < 4) return null;
+  const top = parseWireFields(rawBytes);
+  if (!top) return null;
+  const f134 = top.find((item) => item.field === 134 && item.wire === 2);
+  const f26 = top.find((item) => item.field === 26 && item.wire === 2);
+  if (f134) {
+    return {
+      topFields: top.map((item) => item.field),
+      f134: summarizeWire(f134.value, 0),
+    };
+  }
+  if (f26) {
+    const stickerFields = parseWireFields(f26.value);
+    if (stickerFields?.some((item) => item.field === 26 && item.wire === 2)) {
+      return {
+        topFields: top.map((item) => item.field),
+        f26: summarizeWire(f26.value, 0),
+      };
+    }
+  }
+  return null;
+}
+
 // WhatsApp sound sticker wire format:
 // Message.134 { 1 { 26: StickerMessage + StickerMessage.24=0 + StickerMessage.26: AudioMessage } }
 function soundStickerPayload(stickerMessage, audioMessage) {
@@ -73,6 +177,7 @@ function install() {
   const Message = proto.Message;
   if (Message.__soundStickerPatched) return;
   const encode = Message.encode;
+  const decode = Message.decode;
 
   Message.encode = function (message, writer) {
     const audio = message?.[SOUND_STICKER_AUDIO];
@@ -86,6 +191,28 @@ function install() {
     target.uint32(134 * 8 + 2).bytes(payload);
     return target;
   };
+
+  Message.decode = function (reader, length) {
+    try {
+      const rawBytes = reader instanceof Uint8Array
+        ? Buffer.from(reader.buffer, reader.byteOffset, length ?? reader.byteLength)
+        : reader?.buf
+          ? Buffer.from(
+              reader.buf.buffer,
+              reader.buf.byteOffset + reader.pos,
+              length === undefined ? reader.len - reader.pos : length,
+            )
+          : null;
+      const summary = inspectIncomingSoundSticker(rawBytes);
+      if (summary) {
+        log("INFO", "SOUND_STICKER_INCOMING", JSON.stringify(summary));
+      }
+    } catch {
+      // Never interfere with normal decoding.
+    }
+    return decode.call(this, reader, length);
+  };
+
   Message.__soundStickerPatched = true;
 }
 
@@ -132,6 +259,7 @@ module.exports = {
   SOUND_STICKER_AUDIO,
   soundStickerPayload,
   soundStickerField,
+  inspectIncomingSoundSticker,
   install,
   uploadAudio,
   sendSoundSticker,

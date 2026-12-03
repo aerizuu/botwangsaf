@@ -167,3 +167,21 @@ test("batas durasi dan ukuran maksimal .ss sudah diperbesar", () => {
   assert.ok(stikeraudio.MAX_AUDIO_BYTES >= 5_000_000);
   assert.ok(stikeraudio.MAX_STICKER_BYTES >= 2_000_000);
 });
+
+test("inspector menangkap struktur raw protobuf sound sticker masuk", () => {
+  soundSticker.install();
+  const message = proto.Message.create({
+    stickerMessage: { url: "https://example.com/s", mimetype: "image/webp", isAnimated: true },
+  });
+  message[soundSticker.SOUND_STICKER_AUDIO] = proto.Message.AudioMessage.create({
+    url: "https://example.com/a",
+    mimetype: "audio/ogg; codecs=opus",
+    ptt: true,
+    seconds: 5,
+  });
+  const encoded = proto.Message.encode(message).finish();
+  const summary = soundSticker.inspectIncomingSoundSticker(encoded);
+  assert.ok(summary);
+  assert.ok(summary.topFields.includes(134));
+  assert.ok(Array.isArray(summary.f134));
+});
