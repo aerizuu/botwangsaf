@@ -5,19 +5,24 @@ const { log } = require("./logger");
 const SOUND_STICKER_AUDIO = Symbol("soundStickerAudio");
 const MEDIA_DOMAIN_E2EE = Symbol("soundStickerMediaDomainE2ee");
 
-// WhatsApp marks sound-sticker media with ContextInfo.74 { MediaDomainInfo.1 = E2EE }.
+// WhatsApp marks sound-sticker audio with ContextInfo.74 { MediaDomainInfo: { 1: E2EE, 2: e2EeMediaKey } }.
 // Installed WAProto predates that field, so append it at encode time.
 {
   const ContextInfo = proto.ContextInfo;
   const encode = ContextInfo.encode;
+  const mediaDomainBytes = (mediaKey) => Buffer.concat([
+    Buffer.from([8, 1]),
+    ...(mediaKey && mediaKey.length ? [bytesField(2, Buffer.from(mediaKey))] : []),
+  ]);
   ContextInfo.encode = function (message, writer) {
+    const domainKey = message?.[MEDIA_DOMAIN_E2EE];
     if (writer) {
       const result = encode.call(this, message, writer);
-      if (message?.[MEDIA_DOMAIN_E2EE]) writer.uint32(74 * 8 + 2).bytes(Buffer.from([8, 1]));
+      if (domainKey) writer.uint32(74 * 8 + 2).bytes(mediaDomainBytes(domainKey === true ? null : domainKey));
       return result;
     }
     const result = encode.call(this, message);
-    if (message?.[MEDIA_DOMAIN_E2EE]) result.uint32(74 * 8 + 2).bytes(Buffer.from([8, 1]));
+    if (domainKey) result.uint32(74 * 8 + 2).bytes(mediaDomainBytes(domainKey === true ? null : domainKey));
     return result;
   };
 }
@@ -155,12 +160,15 @@ function inspectIncomingSoundSticker(rawBytes) {
 // WhatsApp sound sticker wire format:
 // Message.134 { 1 { 26: StickerMessage + StickerMessage.24=0 + StickerMessage.26: AudioMessage } }
 function soundStickerPayload(stickerMessage, audioMessage) {
-  const withDomain = (media) => ({
-    ...media,
-    contextInfo: { ...(media.contextInfo || {}), [MEDIA_DOMAIN_E2EE]: true },
-  });
-  const stickerBytes = proto.Message.StickerMessage.encode(withDomain(stickerMessage)).finish();
-  const audioBytes = proto.Message.AudioMessage.encode(withDomain(audioMessage)).finish();
+  const audioWithDomain = {
+    ...audioMessage,
+    contextInfo: {
+      ...(audioMessage.contextInfo || {}),
+      [MEDIA_DOMAIN_E2EE]: audioMessage.mediaKey?.length ? audioMessage.mediaKey : true,
+    },
+  };
+  const stickerBytes = proto.Message.StickerMessage.encode(stickerMessage).finish();
+  const audioBytes = proto.Message.AudioMessage.encode(audioWithDomain).finish();
   const sticker = Buffer.concat([
     stickerBytes,
     varintField(24, 0),
@@ -193,22 +201,24 @@ function install() {
   };
 
   Message.decode = function (reader, length) {
-    try {
-      const rawBytes = reader instanceof Uint8Array
-        ? Buffer.from(reader.buffer, reader.byteOffset, length ?? reader.byteLength)
-        : reader?.buf
-          ? Buffer.from(
-              reader.buf.buffer,
-              reader.buf.byteOffset + reader.pos,
-              length === undefined ? reader.len - reader.pos : length,
-            )
-          : null;
-      const summary = inspectIncomingSoundSticker(rawBytes);
-      if (summary) {
-        log("INFO", "SOUND_STICKER_INCOMING", JSON.stringify(summary));
+    if (process.env.DEBUG_SOUND_STICKER === "1") {
+      try {
+        const rawBytes = reader instanceof Uint8Array
+          ? Buffer.from(reader.buffer, reader.byteOffset, length ?? reader.byteLength)
+          : reader?.buf
+            ? Buffer.from(
+                reader.buf.buffer,
+                reader.buf.byteOffset + reader.pos,
+                length === undefined ? reader.len - reader.pos : length,
+              )
+            : null;
+        const summary = inspectIncomingSoundSticker(rawBytes);
+        if (summary) {
+          log("INFO", "SOUND_STICKER_INCOMING", JSON.stringify(summary));
+        }
+      } catch {
+        // Never interfere with normal decoding.
       }
-    } catch {
-      // Never interfere with normal decoding.
     }
     return decode.call(this, reader, length);
   };
@@ -221,7 +231,6 @@ async function uploadAudio(sock, buffer, options = {}) {
     {
       audio: buffer,
       mimetype: "audio/ogg; codecs=opus",
-      ptt: true,
       seconds: options.soundStickerSeconds || 16,
       ...(options.soundStickerWaveform
         ? { waveform: Buffer.from(options.soundStickerWaveform, "base64") }
@@ -229,6 +238,7 @@ async function uploadAudio(sock, buffer, options = {}) {
     },
     { upload: sock.waUploadToServer },
   );
+  delete audioMessage.ptt;
   return audioMessage;
 }
 
@@ -242,6 +252,10 @@ async function sendSoundSticker(sock, jid, stickerBuffer, audioBuffer, options =
         width: 512,
         height: 512,
         stickerSentTs: Date.now(),
+        isAvatar: false,
+        isAiSticker: false,
+        isLottie: false,
+        accessibilityLabel: "",
       },
       { upload: sock.waUploadToServer },
     ).then(({ stickerMessage: sticker }) => sticker),

@@ -73,11 +73,13 @@ test("video tanpa audio terdeteksi dari stderr ffmpeg", () => {
   assert.match(original.message, /matches no streams/);
 });
 
-test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {
-  const sticker = proto.Message.StickerMessage.create({ url: "webp" });
+test("stiker bersuara membungkus audio di field 134 -> 1 -> 26 dengan MediaDomainInfo.e2EeMediaKey", () => {
+  const mediaKey = Buffer.alloc(32, 7);
+  const sticker = proto.Message.StickerMessage.create({ url: "webp", isAnimated: true });
   const audio = proto.Message.AudioMessage.create({
     url: "opus",
     mimetype: "audio/ogg; codecs=opus",
+    mediaKey,
   });
   const bytes = soundSticker.soundStickerField(sticker, audio);
 
@@ -91,14 +93,21 @@ test("stiker bersuara membungkus audio di field 134 -> 1 -> 26", () => {
 
   const stickerFields = fields(wrappedSticker.value);
   assert.ok(stickerFields.some((f) => f.field === 24 && f.value === 0));
-  assert.ok(stickerFields.some((f) => f.field === 26));
+  assert.ok(!stickerFields.some((f) => f.field === 17));
+  const audioField = stickerFields.find((f) => f.field === 26);
+  assert.ok(audioField);
 
-  const hasMediaDomain = (mediaBytes) => {
-    const context = fields(mediaBytes).find((f) => f.field === 17);
-    return context && fields(context.value).some((f) => f.field === 74 && f.value[0] === 8 && f.value[1] === 1);
-  };
-  assert.ok(hasMediaDomain(wrappedSticker.value));
-  assert.ok(hasMediaDomain(stickerFields.find((f) => f.field === 26).value));
+  const audioFields = fields(audioField.value);
+  assert.ok(!audioFields.some((f) => f.field === 6));
+  const context = audioFields.find((f) => f.field === 17);
+  assert.ok(context);
+  const mediaDomain = fields(context.value).find((f) => f.field === 74);
+  assert.ok(mediaDomain);
+  const domainFields = fields(mediaDomain.value);
+  assert.ok(domainFields.some((f) => f.field === 1 && f.value === 1));
+  const e2eeKey = domainFields.find((f) => f.field === 2);
+  assert.ok(e2eeKey);
+  assert.deepEqual(e2eeKey.value, mediaKey);
 });
 
 test("encode biasa tidak berubah setelah patch dipasang", () => {
