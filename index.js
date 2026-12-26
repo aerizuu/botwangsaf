@@ -18,6 +18,7 @@ const {
   DisconnectReason,
   downloadContentFromMessage,
   jidDecode,
+  normalizeMessageContent,
 } = require("@whiskeysockets/baileys");
 
 const PREFIXES = [".", "/", "!"];
@@ -41,8 +42,20 @@ const state = {
   },
 };
 const messages = new Map();
+const rawMessages = new Map();
+const MAX_CACHED_MESSAGES = 1000;
 const processedMessages = new Set();
 const activeMessageKeys = new Set();
+
+function rememberMessage(map, key, value) {
+  if (!key || !value) return;
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_CACHED_MESSAGES) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
 let latestQr = null;
 const qrViewToken = crypto.randomBytes(24).toString("hex");
 let commandCount = 0;
@@ -137,10 +150,7 @@ function loadCommands() {
 const commands = loadCommands();
 
 function unwrapContent(message) {
-  let content = message.message || {};
-  if (content.ephemeralMessage) content = content.ephemeralMessage.message;
-  if (content.viewOnceMessage) content = content.viewOnceMessage.message;
-  return content;
+  return normalizeMessageContent(message?.message) || {};
 }
 function bodyOf(message) {
   const c = unwrapContent(message);
@@ -159,48 +169,72 @@ function makeMessage(sock, raw) {
     _raw: raw, _data: { from, chatId: from, author: key.participant },
     id: { _serialized: key.id, id: key.id, remote: from, participant: key.participant, fromMe: Boolean(key.fromMe) },
     from, to: from, author: key.participant, body: bodyOf(raw), fromMe: Boolean(key.fromMe),
-    type: mediaNode(raw) ? (unwrapContent(raw).audioMessage ? "audio" : unwrapContent(raw).imageMessage ? "image" : "video") : "chat",
+    type: mediaNode(raw) ? (content.audioMessage ? "audio" : content.imageMessage ? "image" : content.stickerMessage ? "sticker" : "video") : "chat",
     hasMedia: Boolean(mediaNode(raw)), hasQuotedMsg: Boolean(quotedContext?.stanzaId),
     async reply(value, _unused, options = {}) {
       return sendContent(sock, from, value, { ...options, quoted: raw });
     },
     async downloadMedia() { return downloadMedia(raw); },
     async getQuotedMessage() {
-      const id = unwrapContent(raw).extendedTextMessage?.contextInfo?.stanzaId;
-      return id ? messages.get(`${from}:${id}`) || null : null;
+      const context = unwrapContent(raw).extendedTextMessage?.contextInfo;
+      const id = context?.stanzaId;
+      if (!id) return null;
+      const cached = messages.get(`${from}:${id}`);
+      if (cached) return cached;
+      if (context?.quotedMessage) {
+        return makeMessage(sock, {
+          key: {
+            remoteJid: context.remoteJid || from,
+            id,
+            participant: context.participant,
+            fromMe: false,
+          },
+          message: context.quotedMessage,
+        });
+      }
+      return null;
     },
     async getChat() { return { id: { _serialized: from }, name: from, participants: [] }; },
     async getContact() { return { id: { _serialized: from }, number: from.split("@")[0] }; },
   };
   return wrapped;
 }
-function sendContent(sock, jid, content, options = {}) {
-  if (typeof content === "string") return sock.sendMessage(jid, { text: content }, options);
-  if (content?.data && content?.mimetype) {
+async function sendContent(sock, jid, content, options = {}) {
+  let sent;
+  if (typeof content === "string") {
+    sent = await sock.sendMessage(jid, { text: content }, options);
+  } else if (content?.data && content?.mimetype) {
     const buffer = Buffer.from(content.data, "base64");
     if (options.soundStickerAudio) {
-      return soundSticker.sendSoundSticker(
+      sent = await soundSticker.sendSoundSticker(
         sock,
         jid,
         buffer,
         Buffer.from(options.soundStickerAudio, "base64"),
         options,
       );
+    } else if (content.mimetype === "image/webp" || options.sendMediaAsSticker) {
+      const { sendMediaAsSticker, stickerName, stickerAuthor, ...sendOptions } = options;
+      sent = await sock.sendMessage(jid, { sticker: buffer }, sendOptions);
+    } else {
+      const type = content.mimetype.startsWith("video/") ? "video" : content.mimetype.startsWith("audio/") ? "audio" : "image";
+      sent = await sock.sendMessage(jid, { [type]: buffer, caption: options.caption || "", ...(type === "video" && Number.isFinite(content.seconds) ? { seconds: content.seconds } : {}) }, options);
     }
-    if (content.mimetype === "image/webp" || options.sendMediaAsSticker) {
-      return sock.sendMessage(jid, { sticker: buffer }, options);
-    }
-    const type = content.mimetype.startsWith("video/") ? "video" : content.mimetype.startsWith("audio/") ? "audio" : "image";
-    return sock.sendMessage(jid, { [type]: buffer, caption: options.caption || "", ...(type === "video" && Number.isFinite(content.seconds) ? { seconds: content.seconds } : {}) }, options);
+  } else if (content?.id?._serialized) {
+    sent = await sock.sendMessage(jid, { text: content.id._serialized }, options);
+  } else {
+    sent = await sock.sendMessage(jid, { text: String(content ?? "") }, options);
   }
-  if (content?.id?._serialized) return sock.sendMessage(jid, { text: content.id._serialized }, options);
-  return sock.sendMessage(jid, { text: String(content ?? "") }, options);
+  if (sent?.key?.remoteJid && sent?.key?.id && sent?.message) {
+    rememberMessage(rawMessages, `${sent.key.remoteJid}:${sent.key.id}`, sent);
+  }
+  return sent;
 }
 async function downloadMedia(raw) {
   const node = mediaNode(raw);
-  if (!node || !node.url) return null;
+  if (!node || (!node.url && !node.directPath)) return null;
   const c = unwrapContent(raw);
-  const kind = c.imageMessage ? "image" : c.videoMessage ? "video" : c.audioMessage ? "audio" : "document";
+  const kind = c.imageMessage ? "image" : c.videoMessage ? "video" : c.audioMessage ? "audio" : c.stickerMessage ? "sticker" : "document";
   const stream = await downloadContentFromMessage(node, kind);
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
@@ -217,7 +251,12 @@ async function handleMessage(sock, raw) {
   processedMessages.add(messageKey);
   activeMessageKeys.add(messageKey);
   const message = makeMessage(sock, raw);
-  messages.set(messageKey, message);
+  rememberMessage(messages, messageKey, message);
+  rememberMessage(rawMessages, messageKey, raw);
+  if (process.env.DEBUG_SOUND_STICKER === "1") {
+    const summary = soundSticker.inspectIncomingSoundSticker(raw.message);
+    if (summary) log("INFO", "SOUND_STICKER_INCOMING", JSON.stringify(summary));
+  }
   if (message.hasMedia) state.lastMedia.set(message.from, message);
   const input = parseCommand(message.body);
   if (!message.fromMe && input) log("INFO", "Command diterima", `command=${input.name} chat=${message.from}`);
@@ -320,6 +359,7 @@ async function start(selectedMode) {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
+    getMessage: async (key) => rawMessages.get(`${key.remoteJid}:${key.id}`)?.message,
     // Pairing may take longer on a cloud host. Do not abort the request while
     // WhatsApp is waiting for the code entered on the phone.
     defaultQueryTimeoutMs: undefined,

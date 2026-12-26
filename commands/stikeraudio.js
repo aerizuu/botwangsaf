@@ -14,9 +14,9 @@ const { log } = require("../services/logger");
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || "ffmpeg";
-const MAX_DURATION_SECONDS = Number(process.env.SOUND_STICKER_MAX_SECONDS) || 16;
-const MAX_AUDIO_BYTES = Number(process.env.SOUND_STICKER_MAX_AUDIO_BYTES) || 5_000_000;
-const MAX_STICKER_BYTES = Number(process.env.SOUND_STICKER_MAX_STICKER_BYTES) || 2_000_000;
+const MAX_DURATION_SECONDS = Number(process.env.SOUND_STICKER_MAX_SECONDS) || 10;
+const MAX_AUDIO_BYTES = Number(process.env.SOUND_STICKER_MAX_AUDIO_BYTES) || 1_000_000;
+const MAX_STICKER_BYTES = Number(process.env.SOUND_STICKER_MAX_STICKER_BYTES) || 500_000;
 
 function extensionOf(media) {
   return String(media?.mimetype || "")
@@ -58,50 +58,62 @@ async function toOpus(media) {
   const inputPath = path.join(os.tmpdir(), `wa-ss-${id}.${extensionOf(media)}`);
   const outputPath = path.join(os.tmpdir(), `wa-ss-${id}.ogg`);
 
+  const encodeOpus = async (bitrate) => {
+    await execFileAsync(
+      FFMPEG_PATH,
+      [
+        "-y",
+        "-i",
+        inputPath,
+        "-t",
+        String(MAX_DURATION_SECONDS),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        bitrate,
+        "-vbr",
+        "on",
+        "-application",
+        "audio",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-f",
+        "ogg",
+        outputPath,
+      ],
+      { maxBuffer: 16 * 1024 * 1024 },
+    );
+    return fs.readFile(outputPath);
+  };
+
   try {
     await fs.writeFile(inputPath, Buffer.from(media.data, "base64"));
-    // Mono 48kHz Ogg Opus for mobile WhatsApp compatibility, capped to MAX_DURATION_SECONDS.
-    try {
-      await execFileAsync(
-        FFMPEG_PATH,
-        [
-          "-y",
-          "-i",
-          inputPath,
-          "-t",
-          String(MAX_DURATION_SECONDS),
-          "-vn",
-          "-sn",
-          "-dn",
-          "-map",
-          "0:a:0",
-          "-map_metadata",
-          "-1",
-          "-ac",
-          "1",
-          "-ar",
-          "48000",
-          "-c:a",
-          "libopus",
-          "-b:a",
-          "64k",
-          "-vbr",
-          "on",
-          "-application",
-          "audio",
-          "-avoid_negative_ts",
-          "make_zero",
-          "-f",
-          "ogg",
-          outputPath,
-        ],
-        { maxBuffer: 16 * 1024 * 1024 },
-      );
-    } catch (error) {
-      throw markNoAudio(error);
+    // Mono 48kHz Ogg Opus capped to MAX_DURATION_SECONDS and WhatsApp's 1 MB audio limit.
+    let buffer = null;
+    for (const bitrate of ["48k", "32k", "24k"]) {
+      try {
+        buffer = await encodeOpus(bitrate);
+      } catch (error) {
+        throw markNoAudio(error);
+      }
+      if (buffer.length <= MAX_AUDIO_BYTES) break;
     }
-    const buffer = await fs.readFile(outputPath);
-    if (buffer.length > MAX_AUDIO_BYTES) throw new Error("audio sticker terlalu besar");
+    if (!buffer || buffer.length > MAX_AUDIO_BYTES) {
+      const error = new Error(`audio sticker terlalu besar (${buffer?.length || 0} bytes)`);
+      error.soundStickerAudioTooLarge = true;
+      throw error;
+    }
     const { stdout } = await execFileAsync(
       FFMPEG_PATH,
       ["-v", "error", "-i", outputPath, "-f", "s16le", "-ac", "1", "-ar", "8000", "pipe:1"],
@@ -168,6 +180,8 @@ module.exports = {
         convertToWebp(media, {
           maxSeconds: MAX_DURATION_SECONDS,
           maxBytes: MAX_STICKER_BYTES,
+          packName: state.config.stickerPackname,
+          author: state.config.stickerAuthor,
         }),
         toOpus(media),
       ]);
@@ -186,11 +200,15 @@ module.exports = {
     } catch (error) {
       const detail = getErrorMessage(error);
       log("ERROR", "Pembuatan stiker bersuara gagal", detail);
-      await message.reply(
-        error?.soundStickerNoAudio
-          ? "Video itu tidak punya audio. Kirim MP4 yang ada suaranya lalu `.ss`."
-          : "Gagal membuat stiker bersuara. Coba video MP4 lain.",
-      );
+      if (error?.soundStickerNoAudio) {
+        await message.reply("Video itu tidak punya audio. Kirim MP4 yang ada suaranya lalu `.ss`.");
+        return;
+      }
+      if (error?.stickerTooLarge || error?.soundStickerAudioTooLarge) {
+        await message.reply("Video terlalu berat/panjang untuk dijadikan sound sticker (batas WhatsApp 500 KB stiker & 1 MB audio). Coba potong video lebih pendek (mis. 3–8 detik).");
+        return;
+      }
+      await message.reply("Gagal membuat stiker bersuara. Coba video MP4 lain.");
     }
   },
 };

@@ -1,7 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
-const { proto } = require("@whiskeysockets/baileys");
+const { Image } = require("node-webpmux");
+const { generateWAMessage, normalizeMessageContent, proto } = require("@whiskeysockets/baileys");
 const soundSticker = require(path.join(__dirname, "..", "services", "sound-sticker"));
 
 const stiker = require(path.join(__dirname, "..", "commands", "stiker"));
@@ -41,6 +42,70 @@ function fields(buf) {
   return out;
 }
 
+function makeOggOpus() {
+  const oggCrc = (page) => {
+    let crc = 0;
+    for (let i = 0; i < page.length; i++) {
+      const c = (crc >>> 24) ^ (i >= 22 && i < 26 ? 0 : page[i]);
+      let r = c << 24;
+      for (let b = 0; b < 8; b++) r = r & 0x80000000 ? (r << 1) ^ 0x04c11db7 : r << 1;
+      crc = ((crc << 8) ^ r) >>> 0;
+    }
+    return crc;
+  };
+  const makePage = (headerType, granule, serial, seq, payload) => {
+    const buf = Buffer.alloc(28 + payload.length);
+    buf.write("OggS", 0, "latin1");
+    buf[5] = headerType;
+    buf.writeUInt32LE(granule >>> 0, 6);
+    buf.writeUInt32LE(serial, 14);
+    buf.writeUInt32LE(seq, 18);
+    buf[26] = 1;
+    buf[27] = payload.length;
+    payload.copy(buf, 28);
+    buf.writeUInt32LE(oggCrc(buf), 22);
+    return buf;
+  };
+  const opusHead = Buffer.alloc(19);
+  opusHead.write("OpusHead", 0, "latin1");
+  opusHead[8] = 1;
+  opusHead[9] = 1;
+  opusHead.writeUInt16LE(312, 10);
+  opusHead.writeUInt32LE(48000, 12);
+  const opusTags = Buffer.from("OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00", "latin1");
+  return Buffer.concat([
+    makePage(0x02, 0, 1, 0, opusHead),
+    makePage(0x00, 0, 1, 1, opusTags),
+    makePage(0x04, 48000 * 3 + 312, 1, 2, Buffer.from([0xf8, 0xff, 0xfe])),
+  ]);
+}
+
+async function makeAnimatedWebpBuffer({ withAlphaFlag = false } = {}) {
+  const empty = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+    0x56, 0x50, 0x38, 0x20, 0x18, 0x00, 0x00, 0x00, 0x30, 0x01, 0x00, 0x9d,
+    0x01, 0x2a, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa4, 0x00,
+    0x03, 0x70, 0x00, 0xfe, 0xfb, 0xfd, 0x50, 0x00,
+  ]);
+  const frame = new Image();
+  await frame.load(empty);
+  const base = new Image();
+  await base.load(empty);
+  base.convertToAnim();
+  const out = await base.save(null, {
+    width: 512,
+    height: 512,
+    frames: [
+      { img: frame, delay: 100 },
+      { img: frame, delay: 100 },
+      { img: frame, delay: 100 },
+    ],
+    loops: 0,
+  });
+  if (withAlphaFlag) out[20] |= 0x10;
+  return out;
+}
+
 test("alias .s dan .ss mengarah ke command yang benar", () => {
   const map = new Map();
   for (const command of [stiker, stikeraudio]) {
@@ -73,124 +138,121 @@ test("video tanpa audio terdeteksi dari stderr ffmpeg", () => {
   assert.match(original.message, /matches no streams/);
 });
 
-test("stiker bersuara membungkus audio di field 134 -> 1 -> 26 dengan MediaDomainInfo.e2EeMediaKey", () => {
-  const mediaKey = Buffer.alloc(32, 7);
-  const sticker = proto.Message.StickerMessage.create({ url: "webp", isAnimated: true });
-  const audio = proto.Message.AudioMessage.create({
-    url: "opus",
-    mimetype: "audio/ogg; codecs=opus",
-    mediaKey,
-  });
-  const bytes = soundSticker.soundStickerField(sticker, audio);
+test("batas ukuran dan durasi stiker sesuai batas WhatsApp", () => {
+  assert.ok(stiker.DEFAULT_MAX_VIDEO_SECONDS <= 10);
+  assert.ok(stiker.DEFAULT_MAX_STICKER_BYTES <= 500_000);
+  assert.ok(stiker.DEFAULT_MAX_STATIC_STICKER_BYTES <= 100_000);
 
-  const wrapper = fields(bytes);
-  assert.equal(wrapper.length, 1);
-  assert.equal(wrapper[0].field, 134);
-
-  const inner = fields(fields(wrapper[0].value)[0].value);
-  const wrappedSticker = inner.find((f) => f.field === 26);
-  assert.ok(wrappedSticker);
-
-  const stickerFields = fields(wrappedSticker.value);
-  assert.ok(stickerFields.some((f) => f.field === 24 && f.value === 0));
-  assert.ok(!stickerFields.some((f) => f.field === 17));
-  const audioField = stickerFields.find((f) => f.field === 26);
-  assert.ok(audioField);
-
-  const audioFields = fields(audioField.value);
-  assert.ok(!audioFields.some((f) => f.field === 6));
-  const context = audioFields.find((f) => f.field === 17);
-  assert.ok(context);
-  const mediaDomain = fields(context.value).find((f) => f.field === 74);
-  assert.ok(mediaDomain);
-  const domainFields = fields(mediaDomain.value);
-  assert.ok(domainFields.some((f) => f.field === 1 && f.value === 1));
-  const e2eeKey = domainFields.find((f) => f.field === 2);
-  assert.ok(e2eeKey);
-  assert.deepEqual(e2eeKey.value, mediaKey);
+  assert.ok(stikeraudio.MAX_DURATION_SECONDS <= 10);
+  assert.ok(stikeraudio.MAX_AUDIO_BYTES <= 1_000_000);
+  assert.ok(stikeraudio.MAX_STICKER_BYTES <= 500_000);
 });
 
-test("encode biasa tidak berubah setelah patch dipasang", () => {
-  soundSticker.install();
-  const message = proto.Message.create({ conversation: "halo" });
-  assert.equal(proto.Message.decode(proto.Message.encode(message).finish()).conversation, "halo");
-});
-
-test("encode patch memindahkan stiker bersuara ke field 134", () => {
-  soundSticker.install();
-  const message = proto.Message.create({ stickerMessage: { url: "webp" } });
-  message[soundSticker.SOUND_STICKER_AUDIO] = proto.Message.AudioMessage.create({
-    url: "opus",
-    mimetype: "audio/ogg; codecs=opus",
+test("attachStickerExif menambahkan EXIF tanpa re-encode frame animasi", async () => {
+  const animWebp = await makeAnimatedWebpBuffer({ withAlphaFlag: true });
+  const tagged = await stiker.attachStickerExif(animWebp, {
+    packName: "Pack Test",
+    author: "Author Test",
   });
 
-  const bytes = proto.Message.encode(message).finish();
+  assert.ok(tagged.length - animWebp.length < 512);
+  assert.notEqual(tagged[20] & 0x10, 0);
+  const loaded = new Image();
+  await loaded.load(tagged);
+  assert.equal(loaded.width, 512);
+  assert.equal(loaded.height, 512);
+  assert.equal(loaded.hasAnim, true);
+  assert.equal(loaded.frames.length, 3);
+  assert.ok(loaded.exif && loaded.exif.length > 22);
+  const exifJson = JSON.parse(loaded.exif.subarray(22).toString("utf8"));
+  assert.equal(exifJson["sticker-pack-name"], "Pack Test");
+  assert.equal(exifJson["sticker-pack-publisher"], "Author Test");
+});
+
+test("encode biasa tidak berubah dan native sound sticker memakai audioStickerMessage (field 134)", async () => {
+  soundSticker.install();
+  const plain = proto.Message.create({ conversation: "halo" });
+  assert.equal(proto.Message.decode(proto.Message.encode(plain).finish()).conversation, "halo");
+
+  const animWebp = await makeAnimatedWebpBuffer();
+  const oggAudio = makeOggOpus();
+  const payload = soundSticker.buildSoundStickerPayload(animWebp, oggAudio);
+  const quotedRaw = {
+    key: { remoteJid: "6281111111111@s.whatsapp.net", id: "QUOTED123", fromMe: false },
+    message: { conversation: "video asal" },
+  };
+
+  const fullMsg = await generateWAMessage(
+    "6281111111111@s.whatsapp.net",
+    payload,
+    {
+      userJid: "6280000000000@s.whatsapp.net",
+      quoted: quotedRaw,
+      upload: async (_path, opts) => ({
+        mediaUrl: `https://mmg.whatsapp.net/d/f/${opts.mediaType}`,
+        directPath: `/d/f/${opts.mediaType}`,
+      }),
+    },
+  );
+
+  const bytes = proto.Message.encode(fullMsg.message).finish();
   const top = fields(bytes);
   assert.ok(top.some((f) => f.field === 134));
   assert.ok(!top.some((f) => f.field === 26));
-  assert.ok(!proto.Message.decode(bytes).stickerMessage);
+
+  const decoded = proto.Message.decode(bytes);
+  assert.ok(decoded.audioStickerMessage);
+  assert.ok(decoded.messageContextInfo?.messageSecret?.length === 32);
+
+  const unwrapped = normalizeMessageContent(decoded);
+  assert.equal(unwrapped.stickerMessage.isAnimated, true);
+  assert.equal(unwrapped.stickerMessage.width, 512);
+  assert.equal(unwrapped.stickerMessage.height, 512);
+  assert.equal(unwrapped.stickerMessage.contextInfo.stanzaId, "QUOTED123");
+  assert.equal(unwrapped.stickerMessage.audioMessage.mimetype, "audio/ogg; codecs=opus");
+  assert.equal(unwrapped.stickerMessage.audioMessage.seconds, 3);
+  assert.ok(unwrapped.stickerMessage.audioMessage.streamingSidecar?.length > 0);
+  assert.equal(unwrapped.stickerMessage.audioMessage.ptt, null);
+
+  const summary = soundSticker.inspectIncomingSoundSticker(bytes);
+  assert.deepEqual(summary, {
+    isAnimated: true,
+    width: 512,
+    height: 512,
+    mimetype: "image/webp",
+    audioMimetype: "audio/ogg; codecs=opus",
+    audioSeconds: 3,
+    hasStreamingSidecar: true,
+  });
 });
 
-test("encode patch aman dengan writer dan menempel di deviceSentMessage tanpa double-wrap", () => {
-  soundSticker.install();
-  const { Writer } = require("protobufjs/minimal");
-  const message = proto.Message.create({ stickerMessage: { url: "webp", isAnimated: true } });
-  const audio = proto.Message.AudioMessage.create({
-    url: "opus",
-    mimetype: "audio/ogg; codecs=opus",
-    ptt: true,
+test("sendSoundSticker meneruskan quoted dan membersihkan opsi wrapper", async () => {
+  const animWebp = await makeAnimatedWebpBuffer();
+  const oggAudio = makeOggOpus();
+  let captured = null;
+  const fakeSock = {
+    sendMessage: async (jid, content, opts) => {
+      captured = { jid, content, opts };
+      return { key: { remoteJid: jid, id: "MSG1", fromMe: true } };
+    },
+  };
+  const quoted = { key: { id: "Q1" } };
+
+  await soundSticker.sendSoundSticker(fakeSock, "62812@s.whatsapp.net", animWebp, oggAudio, {
+    quoted,
+    soundStickerAudio: "base64",
+    soundStickerWaveform: "base64",
+    soundStickerSeconds: 3,
+    sendMediaAsSticker: true,
+    stickerName: "Pack",
+    stickerAuthor: "Auth",
   });
-  message[soundSticker.SOUND_STICKER_AUDIO] = audio;
 
-  const noWriterBytes = proto.Message.encode(message).finish();
-  const writer = Writer.create();
-  proto.Message.encode(message, writer);
-  const withWriterBytes = writer.finish();
-  assert.deepEqual(withWriterBytes, noWriterBytes);
-
-  const direct = fields(withWriterBytes);
-  const direct134 = direct.find((f) => f.field === 134);
-  assert.ok(direct134);
-  assert.ok(!direct.some((f) => f.field === 26));
-  const directInner = fields(direct134.value);
-  assert.equal(directInner[0].field, 1);
-  assert.equal(fields(directInner[0].value)[0].field, 26);
-
-  const outer = proto.Message.create({
-    deviceSentMessage: { destinationJid: "1@s.whatsapp.net", message },
-  });
-  const nestedMessage = fields(
-    fields(proto.Message.encode(outer).finish()).find((f) => f.field === 31).value,
-  ).find((f) => f.field === 2);
-  const nested134 = fields(nestedMessage.value).find((f) => f.field === 134);
-  assert.ok(nested134);
-  const nestedInner = fields(nested134.value);
-  assert.equal(nestedInner[0].field, 1);
-  const nestedSticker = fields(nestedInner[0].value).find((f) => f.field === 26);
-  assert.ok(nestedSticker);
-  assert.ok(fields(nestedSticker.value).some((f) => f.field === 26));
-});
-
-test("batas durasi dan ukuran maksimal .ss sudah diperbesar", () => {
-  assert.ok(stikeraudio.MAX_DURATION_SECONDS >= 16);
-  assert.ok(stikeraudio.MAX_AUDIO_BYTES >= 5_000_000);
-  assert.ok(stikeraudio.MAX_STICKER_BYTES >= 2_000_000);
-});
-
-test("inspector menangkap struktur raw protobuf sound sticker masuk", () => {
-  soundSticker.install();
-  const message = proto.Message.create({
-    stickerMessage: { url: "https://example.com/s", mimetype: "image/webp", isAnimated: true },
-  });
-  message[soundSticker.SOUND_STICKER_AUDIO] = proto.Message.AudioMessage.create({
-    url: "https://example.com/a",
-    mimetype: "audio/ogg; codecs=opus",
-    ptt: true,
-    seconds: 5,
-  });
-  const encoded = proto.Message.encode(message).finish();
-  const summary = soundSticker.inspectIncomingSoundSticker(encoded);
-  assert.ok(summary);
-  assert.ok(summary.topFields.includes(134));
-  assert.ok(Array.isArray(summary.f134));
+  assert.equal(captured.jid, "62812@s.whatsapp.net");
+  assert.equal(captured.content.isAnimated, true);
+  assert.equal(captured.content.width, 512);
+  assert.equal(captured.content.height, 512);
+  assert.equal(captured.content.sticker, animWebp);
+  assert.equal(captured.content.sound, oggAudio);
+  assert.deepEqual(captured.opts, { quoted });
 });
